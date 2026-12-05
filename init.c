@@ -4191,6 +4191,9 @@ static void auto_fwload(void)
 		usleep(100000);
 	}
 	mkdir_p("/lib/firmware/mediatek/mt6893");
+	/* nvdata does not depend on the vendor image; extract it even when
+	 * the /vendor mount below fails (which it does on this unit). */
+	fwload_nvdata();
 	cmd_fwload(1, (char *[]){ "fwload", NULL });
 }
 
