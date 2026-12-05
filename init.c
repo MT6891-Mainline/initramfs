@@ -1390,7 +1390,7 @@ static int usb_watch_loop_once(const char *charger)
 				 * host did not enumerate us at all - unbinding a
 				 * working controller can leave no ttyACM0 behind.
 				 */
-				if (udc_wait_configured(4000) == 0) {
+				if (udc_wait_configured(15000) == 0) {
 					if (usb_hangup_stale_shell() == 0) {
 						kmsg_line("init: replug: hung up stale shell\n");
 						return -1;	/* keep watching */
@@ -1421,7 +1421,7 @@ static void usb_wait_tty_and_reexec(void)
 			dup2(tty, 1);
 			dup2(tty, 2);
 			kmsg_line("init: replug: console back, restarting init\n");
-			execl("/init", "init", NULL);
+			execl("/init", "init", "--replug", NULL);
 			return;
 		}
 		usleep(200000);
@@ -4225,11 +4225,12 @@ static void auto_fwload(void)
 	cmd_fwload(1, (char *[]){ "fwload", NULL });
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
 	char rootbuf[1024];
 	const char *rootdev = NULL;
 	int volup_at_boot = 0;
+	int replug_restart = argc > 1 && !strcmp(argv[1], "--replug");
 
 	redirect_to_kmsg();
 	usb_open_console();
@@ -4249,6 +4250,18 @@ int main(void)
 	kmsg("init: step 1: mounting pseudo filesystems\n");
 	mount_pseudo_fs();
 	kmsg("init: step 2: pseudo filesystems mounted\n");
+
+	/*
+	 * A replug restart only needs the console back.  Do not replay the
+	 * kernel log or the hardware diagnostics: that is hundreds of lines
+	 * on the same serial link the user just reconnected.
+	 */
+	if (replug_restart) {
+		usb_start_watcher();
+		printf("init: replug restart, console only\n");
+		fflush(stdout);
+		goto console_shell;
+	}
 
 	/* Latch the volume-up state now: the display (and therefore the
 	 * recovery UI) only appears ~12s in, long after a user has let go of
@@ -4349,6 +4362,7 @@ int main(void)
 		fflush(stdout);
 	}
 
+console_shell:
 	sh_fd = open("/dev/ttyGS0", O_RDWR | O_NONBLOCK);
 	if (sh_fd >= 0) {
 		/*
