@@ -1345,6 +1345,30 @@ static int udc_is_configured(void)
 	return ret;
 }
 
+/*
+ * The shell is the foreground process group of ttyGS0.  On replug that
+ * process can stay blocked on a tty whose USB side was torn down; the host
+ * sees a fresh ttyACM0 but no prompt.  Hang the stale group up so the main
+ * init's waitpid() loop restarts the shell.
+ */
+static int usb_hangup_stale_shell(void)
+{
+	int fd = open("/dev/ttyGS0", O_RDWR | O_NOCTTY | O_NONBLOCK);
+	pid_t pg;
+	int ret;
+
+	if (fd < 0)
+		return -1;
+	pg = tcgetpgrp(fd);
+	close(fd);
+	if (pg <= 0)
+		return -1;
+	ret = kill(-pg, SIGHUP);
+	if (ret == 0)
+		usleep(100000);
+	return ret;
+}
+
 /* Wait for the charger to report a rising edge.  Returns 0 if a rebind is needed. */
 static int usb_watch_loop_once(const char *charger)
 {
@@ -1358,15 +1382,23 @@ static int usb_watch_loop_once(const char *charger)
 		if (read_int_file(path, &v) == 0) {
 			if (prev == 0 && v == 1) {
 				/*
-				 * Always rebind on replug.  Letting the host
-				 * re-enumerate the existing gadget is not enough: the
-				 * old shell can stay blocked on a tty whose USB side
-				 * was torn down, so minicom sees a new ttyACM0 but the
-				 * board never prints a prompt again.  A rebind destroys
-				 * that tty, the stale shell exits, and a fresh init
-				 * starts a new shell on the recreated one.
+				 * Let the host re-enumerate first.  If it did,
+				 * the gadget is fine and only the shell is stale:
+				 * hang its process group up and let init's
+				 * waitpid() loop respawn it on the same tty.
+				 * Rebinding is reserved for the case where the
+				 * host did not enumerate us at all - unbinding a
+				 * working controller can leave no ttyACM0 behind.
 				 */
-				kmsg_line("init: replug: rebinding USB for a fresh console\n");
+				if (udc_wait_configured(4000) == 0) {
+					if (usb_hangup_stale_shell() == 0) {
+						kmsg_line("init: replug: hung up stale shell\n");
+						return -1;	/* keep watching */
+					}
+					kmsg_line("init: replug: no shell to hang up, restarting init\n");
+					return 0;	/* caller re-takes the console */
+				}
+				kmsg_line("init: replug: no host enumerated us, rebinding USB\n");
 				usb_rebind();
 				return 0;	/* caller re-takes the console */
 			}
