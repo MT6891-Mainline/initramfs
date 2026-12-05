@@ -1358,19 +1358,15 @@ static int usb_watch_loop_once(const char *charger)
 		if (read_int_file(path, &v) == 0) {
 			if (prev == 0 && v == 1) {
 				/*
-				 * Give the host time to re-enumerate.  If it did, the
-				 * UDC reports configured and the shell's /dev/ttyGS0
-				 * is still the same tty - g_serial registers it once at
-				 * bind, not per attach - so the prompt comes back on its
-				 * own and rebinding would only destroy it.  Observed on
-				 * this board: every replug produced a new USB device and
-				 * a fresh ttyACM0 on the host.
+				 * Always rebind on replug.  Letting the host
+				 * re-enumerate the existing gadget is not enough: the
+				 * old shell can stay blocked on a tty whose USB side
+				 * was torn down, so minicom sees a new ttyACM0 but the
+				 * board never prints a prompt again.  A rebind destroys
+				 * that tty, the stale shell exits, and a fresh init
+				 * starts a new shell on the recreated one.
 				 */
-				if (udc_wait_configured(4000) == 0) {
-					kmsg_line("init: replug: host re-enumerated, console should be back\n");
-					return -1;	/* keep watching, change nothing */
-				}
-				kmsg_line("init: replug: no host enumerated us, rebinding USB\n");
+				kmsg_line("init: replug: rebinding USB for a fresh console\n");
 				usb_rebind();
 				return 0;	/* caller re-takes the console */
 			}
