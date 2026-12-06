@@ -247,6 +247,9 @@ static void install_gpu_driver(void)
 
 		if (len < 4 || strcmp(e->d_name + len - 3, ".so"))
 			continue;
+		/* The Vulkan ICD is installed below, not dropped in /root. */
+		if (!strcmp(e->d_name, "libvulkan_panfrost.so"))
+			continue;
 		snprintf(src, sizeof(src), "/lib/firmware/%s", e->d_name);
 		snprintf(dst, sizeof(dst), "/newroot/root/%s", e->d_name);
 		in = open(src, O_RDONLY);
@@ -715,6 +718,34 @@ static void install_panfrost_hook(void)
 	msg("installed panfrost late-load hook");
 }
 
+/*
+ * Optional Vulkan stack: the PanVK G77 build is carried in the initramfs as
+ * /lib/firmware/libvulkan_panfrost.so.  Install it as a normal ICD next to
+ * the distro's libvulkan loader.  Denial itself is EGL/GLES, so this does not
+ * touch the GL driver.
+ */
+static void install_vulkan_icd(void)
+{
+	if (access("/lib/firmware/libvulkan_panfrost.so", R_OK))
+		return;
+	mkdir_p("/newroot/usr/local/lib");
+	if (copy_one("/lib/firmware/libvulkan_panfrost.so",
+		     "/newroot/usr/local/lib/libvulkan_panfrost.so")) {
+		msg("failed to install libvulkan_panfrost.so");
+		return;
+	}
+	mkdir_p("/newroot/usr/share/vulkan/icd.d");
+	write_string("/newroot/usr/share/vulkan/icd.d/panfrost_icd.aarch64.json",
+		     "{\n"
+		     "  \"file_format_version\": \"1.0.0\",\n"
+		     "  \"ICD\": {\n"
+		     "    \"library_path\": \"/usr/local/lib/libvulkan_panfrost.so\",\n"
+		     "    \"api_version\": \"1.3.0\"\n"
+		     "  }\n"
+		     "}\n");
+	msg("installed PanVK ICD");
+}
+
 static int switch_root(const char *dev)
 {
 	const char *init;
@@ -746,6 +777,7 @@ static int switch_root(const char *dev)
 	fwload_vendor();
 	install_firmware();
 	install_gpu_driver();
+	install_vulkan_icd();
 
 	/* Copy the initramfs module tree into the distro; bind-mounting it
 	 * across switch_root made this board reboot, a plain copy does not. */
