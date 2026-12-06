@@ -381,13 +381,14 @@ static int find_named(const char *root, const char *name, int depth,
 
 /*
  * The stock BT_Addr NV item stores the address in display order
- * (04:e5:98:..) while the driver consumes little-endian bdaddr bytes, so the
- * file it loads has to be the reverse.
+ * (04:e5:98:..).  btmtk_read_bdaddr() reverses it into the little-endian
+ * buffer used by the HCI stack, so the firmware file keeps the nvdata
+ * order verbatim.
  */
 static void install_bt_addr(const char *src, const char *dst)
 {
-	unsigned char b[6], r[6];
-	int f, i, n;
+	unsigned char b[6];
+	int f, n;
 
 	f = open(src, O_RDONLY);
 	if (f < 0)
@@ -398,15 +399,163 @@ static void install_bt_addr(const char *src, const char *dst)
 		msg("BT_Addr %s is %d bytes, skipped", src, n);
 		return;
 	}
-	for (i = 0; i < 6; i++)
-		r[i] = b[5 - i];
 	f = open(dst, O_WRONLY | O_CREAT | O_TRUNC, 0644);
 	if (f < 0)
 		return;
-	if (write(f, r, 6) == 6)
+	if (write(f, b, 6) == 6)
 		msg("BT_Addr %02x:%02x:%02x:%02x:%02x:%02x",
-		    r[5], r[4], r[3], r[2], r[1], r[0]);
+		    b[0], b[1], b[2], b[3], b[4], b[5]);
 	close(f);
+}
+
+/* ------------------------------------------------------------------ */
+/* Android super partition metadata                                     */
+/*                                                                      */
+/* The vendor logical partition is not at a fixed sector offset after   */
+/* a stock ROM update.  Parse the liblp geometry/metadata and locate    */
+/* vendor / vendor_a; fall back to VENDOR_OFF if that fails.            */
+/* ------------------------------------------------------------------ */
+#define LP_RESERVED_BYTES	4096ULL
+#define LP_GEOMETRY_SIZE	4096ULL
+#define LP_GEOM_MAGIC		0x616c4467U
+#define LP_HEADER_MAGIC		0x414c5030U
+
+struct lp_geometry {
+	uint32_t magic;
+	uint32_t struct_size;
+	uint8_t checksum[32];
+	uint32_t metadata_max_size;
+	uint32_t metadata_slot_count;
+	uint32_t logical_block_size;
+} __attribute__((packed));
+
+struct lp_table_desc {
+	uint32_t offset;
+	uint32_t num_entries;
+	uint32_t entry_size;
+} __attribute__((packed));
+
+struct lp_header {
+	uint32_t magic;
+	uint16_t major_version;
+	uint16_t minor_version;
+	uint32_t header_size;
+	uint8_t header_checksum[32];
+	uint32_t tables_size;
+	uint8_t tables_checksum[32];
+	struct lp_table_desc partitions;
+	struct lp_table_desc extents;
+	struct lp_table_desc groups;
+	struct lp_table_desc block_devices;
+	uint32_t flags;
+	uint8_t reserved[124];
+} __attribute__((packed));
+
+struct lp_partition {
+	char name[36];
+	uint32_t attributes;
+	uint32_t first_extent_index;
+	uint32_t num_extents;
+	uint32_t group_index;
+} __attribute__((packed));
+
+struct lp_extent {
+	uint64_t num_sectors;
+	uint32_t target_type;
+	uint32_t target_data;
+	uint32_t target_source;
+} __attribute__((packed));
+
+static int lp_find_vendor_extent(int fd, uint64_t *poff, uint64_t *psize)
+{
+	struct lp_geometry geom;
+	unsigned char *meta;
+	uint32_t slot, max_size;
+	int ret = -1;
+
+	if (pread(fd, &geom, sizeof(geom), LP_RESERVED_BYTES) !=
+	    (ssize_t)sizeof(geom))
+		return -1;
+	if (geom.magic != LP_GEOM_MAGIC) {
+		msg("super geometry magic 0x%08x, expected 0x%08x",
+		    geom.magic, LP_GEOM_MAGIC);
+		return -1;
+	}
+	max_size = geom.metadata_max_size;
+	if (max_size < sizeof(struct lp_header) || max_size > (8U << 20))
+		return -1;
+	meta = malloc(max_size);
+	if (!meta)
+		return -1;
+
+	for (slot = 0; slot < geom.metadata_slot_count && slot < 2; slot++) {
+		uint64_t moff = LP_RESERVED_BYTES + LP_GEOMETRY_SIZE * 2 +
+				(uint64_t)max_size * slot;
+		struct lp_header *h;
+		unsigned char *tables;
+		struct lp_partition *parts;
+		struct lp_extent *exts;
+		uint32_t i;
+
+		if (pread(fd, meta, max_size, moff) != (ssize_t)max_size)
+			continue;
+		h = (struct lp_header *)meta;
+		if (h->magic != LP_HEADER_MAGIC)
+			continue;
+		if (h->header_size < 80 || h->header_size > max_size)
+			continue;
+		if (!h->partitions.entry_size || !h->extents.entry_size)
+			continue;
+		if ((uint64_t)h->header_size + h->partitions.offset +
+		    (uint64_t)h->partitions.num_entries *
+			    h->partitions.entry_size > max_size)
+			continue;
+		if ((uint64_t)h->header_size + h->extents.offset +
+		    (uint64_t)h->extents.num_entries *
+			    h->extents.entry_size > max_size)
+			continue;
+		tables = meta + h->header_size;
+		parts = (struct lp_partition *)(tables + h->partitions.offset);
+		exts = (struct lp_extent *)(tables + h->extents.offset);
+
+		for (i = 0; i < h->partitions.num_entries; i++) {
+			static const char *const names[] = {
+				"vendor_a", "vendor", "vendor_b",
+			};
+			struct lp_partition *p =
+				(void *)parts + i * h->partitions.entry_size;
+			int n;
+
+			for (n = 0; n < 3; n++) {
+				struct lp_extent *e;
+
+				if (strncmp(p->name, names[n],
+					    sizeof(p->name)))
+					continue;
+				if (!p->num_extents ||
+				    p->first_extent_index >=
+					    h->extents.num_entries)
+					break;
+				e = (void *)exts + p->first_extent_index *
+						   h->extents.entry_size;
+				if (e->target_type != 0 || e->target_source != 0)
+					break;
+				*poff = (uint64_t)e->target_data * 512;
+				*psize = (uint64_t)e->num_sectors * 512;
+				msg("super %s offset=%llu size=%llu extents=%u",
+				    p->name, (unsigned long long)*poff,
+				    (unsigned long long)*psize, p->num_extents);
+				ret = 0;
+				break;
+			}
+			if (!ret)
+				break;
+		}
+		if (!ret)
+			break;
+	}
+	free(meta);
+	return ret;
 }
 
 /* Copy the vendor firmware tree (WiFi RAM code, ROM patch, cfg files). */
@@ -414,6 +563,7 @@ static void fwload_vendor(void)
 {
 	char dev[64], loopname[32];
 	struct loop_info64 info;
+	uint64_t voff = VENDOR_OFF, vsize = 0;
 	int ffd, loopfd, ctl, i;
 
 	if (find_part("super", dev, sizeof(dev)))
@@ -424,6 +574,21 @@ static void fwload_vendor(void)
 		msg("vendor: open %s: %s", dev, strerror(errno));
 		return;
 	}
+
+	if (lp_find_vendor_extent(ffd, &voff, &vsize))
+		msg("vendor: metadata parse failed, using offset %llu",
+		    (unsigned long long)voff);
+	{
+		unsigned char m[4];
+
+		if (pread(ffd, m, 4, voff + 0x400) == 4)
+			msg("vendor: magic@0x400 %02x %02x %02x %02x",
+			    m[0], m[1], m[2], m[3]);
+		if (pread(ffd, m, 4, voff + 0x438) == 4)
+			msg("vendor: magic@0x438 %02x %02x %02x %02x",
+			    m[0], m[1], m[2], m[3]);
+	}
+
 	ctl = open("/dev/loop-control", O_RDWR);
 	i = ctl >= 0 ? ioctl(ctl, LOOP_CTL_GET_FREE) : -1;
 	if (ctl >= 0)
@@ -444,7 +609,8 @@ static void fwload_vendor(void)
 		return;
 	}
 	memset(&info, 0, sizeof(info));
-	info.lo_offset = VENDOR_OFF;
+	info.lo_offset = voff;
+	info.lo_sizelimit = vsize;
 	snprintf((char *)info.lo_file_name, LO_NAME_SIZE, "%s", dev);
 	if (ioctl(loopfd, LOOP_SET_STATUS64, &info)) {
 		msg("vendor: LOOP_SET_STATUS64: %s", strerror(errno));
@@ -454,7 +620,9 @@ static void fwload_vendor(void)
 		return;
 	}
 	mkdir_p("/mnt/vendor");
-	if (mount(loopname, "/mnt/vendor", "ext4", MS_RDONLY, NULL)) {
+	if (mount(loopname, "/mnt/vendor", "ext4", MS_RDONLY, NULL) &&
+	    mount(loopname, "/mnt/vendor", "erofs", MS_RDONLY, NULL) &&
+	    mount(loopname, "/mnt/vendor", "f2fs", MS_RDONLY, NULL)) {
 		msg("vendor: mount %s: %s", loopname, strerror(errno));
 		ioctl(loopfd, LOOP_CLR_FD, 0);
 		close(loopfd);
