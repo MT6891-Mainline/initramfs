@@ -682,6 +682,39 @@ static void fwload_nvdata(const char *root)
 	umount("/mnt/nvdata");
 }
 
+/*
+ * panfrost probes too early when built in: the GPU power domains are not up
+ * yet and the board hangs before the first frame.  Ship it as a module and
+ * let systemd load it once udev has settled, right before the compositor.
+ * The blacklist stops udev coldplug from loading it earlier; an explicit
+ * modprobe in the chopin-gpu-freq.service drop-in still works.
+ */
+static void write_string(const char *path, const char *s)
+{
+	int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+
+	if (fd < 0) {
+		msg("write %s: %s", path, strerror(errno));
+		return;
+	}
+	write(fd, s, strlen(s));
+	close(fd);
+}
+
+static void install_panfrost_hook(void)
+{
+	mkdir_p("/newroot/etc/modprobe.d");
+	write_string("/newroot/etc/modprobe.d/chopin-panfrost.conf",
+		     "# chopin: do not let udev coldplug probe panfrost early;\n"
+		     "# the GPU power domains are not up yet and the board hangs.\n"
+		     "blacklist panfrost\n");
+	mkdir_p("/newroot/etc/systemd/system/chopin-gpu-freq.service.d");
+	write_string("/newroot/etc/systemd/system/chopin-gpu-freq.service.d/panfrost.conf",
+		     "[Service]\n"
+		     "ExecStartPre=-/sbin/modprobe panfrost\n");
+	msg("installed panfrost late-load hook");
+}
+
 static int switch_root(const char *dev)
 {
 	const char *init;
@@ -717,6 +750,7 @@ static int switch_root(const char *dev)
 	/* Copy the initramfs module tree into the distro; bind-mounting it
 	 * across switch_root made this board reboot, a plain copy does not. */
 	copy_tree("/lib/modules", "/newroot/lib/modules");
+	install_panfrost_hook();
 
 	mkdir_p("/newroot/proc");
 	mkdir_p("/newroot/sys");
